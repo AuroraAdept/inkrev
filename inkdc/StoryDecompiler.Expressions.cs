@@ -125,7 +125,7 @@ namespace inkdc
                             ReadCall(values, divert);
                             break;
                         case VariableAssignment assignment when statements != null:
-                            statements.Add(MakeAssignment(assignment, TakeValue(values)));
+                            statements.Add(MakeAssignment(assignment, TakeValue(values), withinEvaluation: true));
                             break;
                         case ControlCommand control:
                             i = ReadControl(container, i, end, control.commandType, values, statements);
@@ -267,8 +267,17 @@ namespace inkdc
         }
 
         private static VariableAssignmentExpression MakeAssignment(VariableAssignment assignment,
-            ICompiledStructure initializer)
-            => new(assignment.variableName, initializer, assignment.isGlobal, assignment.isNewDeclaration);
+            ICompiledStructure initializer, bool withinEvaluation = false)
+        {
+            // The v20 compiler keeps compound reassignments inside the evaluation block.
+            if (withinEvaluation && !assignment.isNewDeclaration
+                && initializer is BinaryExpression { Op: "+" or "-", Operand1: CompiledVarRef left } update
+                && left.Name == assignment.variableName)
+                return new(assignment.variableName, update.Operand2, assignment.isGlobal,
+                    isDeclaration: false, compoundOperator: update.Op);
+
+            return new(assignment.variableName, initializer, assignment.isGlobal, assignment.isNewDeclaration);
+        }
 
         private static ICompiledStructure TakeValue(Stack<ICompiledStructure> values)
         {

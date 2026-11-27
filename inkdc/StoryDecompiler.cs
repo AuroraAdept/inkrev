@@ -613,7 +613,7 @@ namespace inkdc
                     nextIndex++;
                 }
                 index = nextIndex;
-                return new ConditionalData(conditions, branches, discriminator);
+                return new ConditionalData(conditions, branches, discriminator, usesBranchConditions: true);
             }
             return null;
         }
@@ -999,6 +999,8 @@ namespace inkdc
             this.varRef = varRef;
         }
 
+        public string Name => varRef.name;
+
         public void Decompile(StoryDecompiler dc)
         {
             if (varRef.name != null)
@@ -1277,14 +1279,16 @@ namespace inkdc
         private readonly ICompiledStructure initializer;
         private readonly bool global;
         private readonly bool isDeclaration;
+        private readonly string compoundOperator;
 
         public VariableAssignmentExpression(string variableName, ICompiledStructure initializer,
-            bool global, bool isDeclaration)
+            bool global, bool isDeclaration, string compoundOperator = null)
         {
             this.variableName = variableName;
             this.initializer = initializer;
             this.global = global;
             this.isDeclaration = isDeclaration;
+            this.compoundOperator = compoundOperator;
         }
         public void Decompile(StoryDecompiler dc)
         {
@@ -1293,7 +1297,7 @@ namespace inkdc
                 return;
 
             dc.Out(isDeclaration ? (global ? "VAR " : "~ temp ") : "~ ");
-            dc.Out(variableName + " = ");
+            dc.Out(variableName + " " + compoundOperator + "= ");
             initializer.Decompile(dc);
             dc.Out("\n");
         }
@@ -1457,12 +1461,15 @@ namespace inkdc
 
     class ConditionalData : ICompiledStructure
     {
+        private readonly bool usesBranchConditions;
+
         public ConditionalData(List<ICompiledStructure> conditions, List<CompiledContainer> branches,
-            ICompiledStructure discriminator = null)
+            ICompiledStructure discriminator = null, bool usesBranchConditions = false)
         {
             Conditions = conditions;
             Branches = branches;
             Discriminator = discriminator;
+            this.usesBranchConditions = usesBranchConditions;
         }
 
         public List<ICompiledStructure> Conditions { get; }
@@ -1480,7 +1487,7 @@ namespace inkdc
             }
             for (int i = 0; i < Conditions.Count; i++)
             {
-                if (Conditions.Count > 1)
+                if (usesBranchConditions)
                 {
                     dc.EnsureNewLine();
                     dc.Out("- ");
@@ -1519,7 +1526,7 @@ namespace inkdc
 
         private bool IsMultiline()
         {
-            if (Conditions.Count > 1) return true;
+            if (usesBranchConditions) return true;
             foreach (ICompiledStructure element in Branches)
             {
                 if (IsMultilineElement(element))
