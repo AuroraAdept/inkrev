@@ -31,6 +31,8 @@ namespace inkdc
             inTagLine = false;
             Signatures.Clear();
             externalParameters.Clear();
+            gatherScopes.Clear();
+            weaveAddresses.Clear();
             Container mainContentContainer = Story.mainContentContainer;
             var namedContent = mainContentContainer.namedOnlyContent;
             var sections = new List<ICompiledStructure>();
@@ -106,12 +108,21 @@ namespace inkdc
                 throw new NotSupportedException("Cannot emit an unresolved divert target");
 
             // The runtime resolves a relative divert to its first instruction. Ink source
-            // addresses that same location by the enclosing named knot or stitch.
+            // addresses that location by the enclosing named knot, stitch or gather.
             int end = target.length;
             while (end > 0 && target.GetComponent(end - 1).index == 0)
                 end--;
             if (end == 0)
                 throw new NotSupportedException($"Unnamed divert target '{target}'");
+
+            if (weaveAddresses.Count != 0 && !target.GetComponent(end - 1).isIndex)
+            {
+                var entry = end == target.length ? target
+                    : new Path(Enumerable.Range(0, end).Select(target.GetComponent));
+                if (Story.ContentAtPath(entry).correctObj is Container weavePoint
+                    && weaveAddresses.TryGetValue(weavePoint, out string sourceAddress))
+                    return sourceAddress;
+            }
 
             var names = new string[end];
             for (int i = 0; i < end; i++)
@@ -334,7 +345,7 @@ namespace inkdc
             List<ICompiledStructure> result = new();
             while (index < endIndex)
             {
-                var weave = AnalyzeWeave(container, ref index);
+                var weave = AnalyzeWeave(container, ref index, endIndex);
                 if (weave != null)
                 {
                     result.Add(weave);
@@ -352,12 +363,6 @@ namespace inkdc
                     if (switchStatement != null)
                     {
                         result.Add(switchStatement);
-                        continue;
-                    }
-                    var choice = AnalyzeChoice(container, ref index, endIndex);
-                    if (choice != null)
-                    {
-                        result.Add(choice);
                         continue;
                     }
                     var sequence = AnalyzeSequence(container, ref index);
@@ -387,16 +392,16 @@ namespace inkdc
                 }
                 if (container.content[index] is Container child)
                 {
-                    result.Add(AnalyzeContainer(child));
+                    result.Add(IsGather(child)
+                        ? AnalyzeGather(child, GetWeaveScope(container))
+                        : AnalyzeContainer(child));
                 }
                 else if (container.content[index].IsControlCommand(ControlCommand.CommandType.StartThread))
                 {
                     if (index + 1 < endIndex && container.content[index + 1] is Divert divert)
                     {
                         index++;
-                        result.Add(new DivertStatement(divert.targetPath,
-                            divert.pushesToStack && divert.stackPushType == PushPopType.Tunnel,
-                            true, divert.variableDivertName, divert.hasVariableTarget));
+                        result.Add(new DivertStatement(divert, isThread: true));
                     }
                     else
                     {
@@ -405,9 +410,7 @@ namespace inkdc
                 }
                 else if (container.content[index] is Divert divert)
                 {
-                    result.Add(new DivertStatement(divert.targetPath,
-                        divert.pushesToStack && divert.stackPushType == PushPopType.Tunnel,
-                        false, divert.variableDivertName, divert.hasVariableTarget));
+                    result.Add(new DivertStatement(divert));
                 }
                 else
                 {
@@ -416,169 +419,6 @@ namespace inkdc
                 index++;
             }
             return new CompiledContainer(result);
-        }
-
-        ChoiceData AnalyzeChoice(Container container, ref int index, int endIndex = -1)
-        {
-            var content = container.content;
-            if (endIndex < 0)
-                endIndex = content.Count;
-            if (index >= endIndex || !content[index].IsControlCommand(ControlCommand.CommandType.EvalStart))
-            {
-                return null;
-            }
-            int evalEnd = FindMatchingEnd(container, index, endIndex,
-                ControlCommand.CommandType.EvalStart, ControlCommand.CommandType.EvalEnd);
-            int choicePointIndex = evalEnd + 1;
-            if (evalEnd < 0 || choicePointIndex >= endIndex || content[choicePointIndex] is not ChoicePoint choicePoint)
-                return null;
-
-            ChoiceData choiceData = new(choicePoint);
-            ContainerCursor cursor = new(container, index + 1);
-
-            if (choicePoint.hasStartContent)
-            {
-                if (!container.namedContent.TryGetValue("s", out var startContent)
-                    || startContent is not Container startContentContainer)
-                    throw new NotSupportedException($"Missing choice start content at {container.path}");
-                // last element is divert to $r, need to skip it from decompilation
-                choiceData.StartContent = AnalyzeContainer(startContentContainer, 0, startContentContainer.content.Count - 1);
-                if (cursor.SkipToLabel("$r1"))
-                {
-                    cursor.SkipControlCommand(ControlCommand.CommandType.EndString);
-                }
-            }
-            if (choicePoint.hasChoiceOnlyContent)
-            {
-                int startIndex = cursor.Index;
-                int stringEnd = FindMatchingEnd(container, startIndex, evalEnd,
-                    ControlCommand.CommandType.BeginString, ControlCommand.CommandType.EndString);
-                if (stringEnd < 0)
-                    throw new NotSupportedException($"Unclosed choice text at {container.path}");
-                choiceData.ChoiceOnlyContent = AnalyzeContainer(container, startIndex + 1, stringEnd);
-                cursor = new ContainerCursor(container, stringEnd + 1);
-            }
-            if (choicePoint.hasCondition)
-            {
-                choiceData.Condition = AnalyzeExpression(container, cursor.Index, evalEnd);
-            }
-
-            var target = Story.ContentAtPath(choicePoint.pathOnChoice).container;
-            if (target != null)
-            {
-                ContainerCursor targetCursor = new(target);
-                if (choicePoint.hasStartContent)
-                {
-                    targetCursor.SkipToLabel("$r2");
-                }
-                choiceData.InnerContent = AnalyzeContainer(target, targetCursor.Index);
-            }
-            else
-            {
-                throw new NotSupportedException($"Missing choice target {choicePoint.pathOnChoice}");
-            }
-
-            index = choicePointIndex + 1;
-            return choiceData;
-        }
-
-        WeaveData AnalyzeWeave(Container container, ref int index)
-        {
-            List<ChoiceData> choices = new();
-            int localIndex = index;
-            while (true)
-            {
-                if (localIndex < container.content.Count &&
-                    container.content [localIndex] is Container childContainer)
-                {
-                    var childIndex = 0;
-                    ChoiceData choice = AnalyzeChoice(childContainer, ref childIndex);
-                    if (choice == null || childIndex < childContainer.content.Count - 1) break;
-                    choices.Add(choice);
-                    localIndex++;
-                }
-                else
-                {
-                    break;
-                }
-            }
-            if (choices.Count == 0) return null;
-
-            Path maybeGatherPath = ExtractGatherPath(choices [0]);
-            if (maybeGatherPath != null)
-            {
-                for (int i = 1; i < choices.Count; i++)
-                {
-                    Path otherPath = ExtractGatherPath(choices[i]);
-                    if (otherPath == null || maybeGatherPath.componentsString != otherPath.componentsString)
-                    {
-                        maybeGatherPath = null;
-                        break;
-                    }
-                }
-            }
-            CompiledContainer gatherContent = null;
-            Path outerGatherPath = null;
-            if (maybeGatherPath != null)
-            {
-                SearchResult searchResult = Story.ContentAtPath(maybeGatherPath);
-                var gatherContainer = searchResult.container ?? searchResult.correctObj?.parent as Container;
-                // Compiled weaves use anonymous gather names. A shared divert to a different
-                // knot is ordinary source code and must not be pulled into the weave.
-                if (searchResult.correctObj != null && IsGeneratedGatherName(gatherContainer?.name))
-                {
-                    foreach (var choice in choices)
-                    {
-                        if (choice.InnerContent.Last() is DivertStatement)
-                        {
-                            choice.InnerContent.RemoveAt(choice.InnerContent.Count - 1);
-                        }
-                        else 
-                        {
-                            var weave = LastWeaveForChoice(choice);
-                            if (weave != null)
-                            {
-                                weave.GatherContent = null;
-                            }
-                        }
-                    }
-                    var gatherIndex = searchResult.container != null ? 0 : maybeGatherPath.lastComponent.index;
-                    gatherContent = AnalyzeContainer(gatherContainer, gatherIndex);
-                    outerGatherPath = maybeGatherPath;
-                }
-            }
-            index = localIndex;
-            return new WeaveData(choices, gatherContent, outerGatherPath);
-        }
-
-        Path ExtractGatherPath(ChoiceData choice)
-        {
-            if (choice.InnerContent == null || choice.InnerContent.Count == 0) return null;
-            if (choice.InnerContent.Last() is DivertStatement divert)
-            {
-                return divert.TargetPath;
-            }
-            WeaveData weaveData = LastWeaveForChoice(choice);
-            if (weaveData != null)
-            {
-                return weaveData.OuterGatherPath;
-            }
-
-            return null;
-        }
-
-        WeaveData LastWeaveForChoice(ChoiceData choice)
-        {
-            if (choice.InnerContent?.Last() is CompiledContainer container &&
-                container.Last() is WeaveData weaveData)
-            {
-                while (weaveData.GatherContent?.Last() is WeaveData nextWeaveData)
-                {
-                    weaveData = nextWeaveData;
-                }
-                return weaveData;
-            }
-            return null;
         }
 
         SequenceData AnalyzeSequence(Container container, ref int index)
@@ -792,10 +632,7 @@ namespace inkdc
                 if (!divert.hasVariableTarget && divert.targetPointer.container is Container { hasValidName: true } target)
                     RecordSignature(FormatTargetPath(target.path), stack.Reverse(), isExternal: false, isFunction: false);
                 index = divertIndex + 1;
-                return new DivertStatement(divert.targetPath,
-                    divert.pushesToStack && divert.stackPushType == PushPopType.Tunnel,
-                    isThread, divert.variableDivertName, divert.hasVariableTarget,
-                    stack);
+                return new DivertStatement(divert, isThread, stack);
             }
             if (container.content[endIndex].IsControlCommand(ControlCommand.CommandType.PopFunction))
             {
@@ -1246,21 +1083,21 @@ namespace inkdc
 
     class DivertStatement : ICompiledStructure
     {
-        public DivertStatement(Path targetPath, bool isTunnel, bool isThread, string variableDivertName, bool hasVariableTarget, Stack<ICompiledStructure> parameters = null)
+        private readonly Divert divert;
+
+        public DivertStatement(Divert divert, bool isThread = false, Stack<ICompiledStructure> parameters = null)
         {
-            TargetPath = targetPath;
-            IsTunnel = isTunnel;
+            this.divert = divert;
             IsThread = isThread;
-            VariableDivertName = variableDivertName;
-            HasVariableTarget = hasVariableTarget;
-            Parameters = parameters != null ? parameters.ToArray() : new ICompiledStructure[0];
+            Parameters = parameters?.ToArray() ?? Array.Empty<ICompiledStructure>();
         }
 
-        public Path TargetPath { get; }
-        public bool IsTunnel { get; }
+        public Path TargetPath => divert.targetPath;
+        public Pointer TargetPointer => divert.targetPointer;
+        public bool IsTunnel => divert.pushesToStack && divert.stackPushType == PushPopType.Tunnel;
         public bool IsThread { get; }
-        public string VariableDivertName { get; }
-        public bool HasVariableTarget { get; }
+        public string VariableDivertName => divert.variableDivertName;
+        public bool HasVariableTarget => divert.hasVariableTarget;
         public ICompiledStructure[] Parameters { get; }
 
         public void Decompile(StoryDecompiler dc)
@@ -1449,11 +1286,9 @@ namespace inkdc
 
         public void Decompile(StoryDecompiler dc)
         {
-            for (int i = 0; i < dc.ChoiceNesting; i++)
-            {
-                dc.Out("* ");
-            }
-            dc.Out(Choice.onceOnly ? "* " : "+ ");
+            string bullet = Choice.onceOnly ? "* " : "+ ";
+            for (int i = 0; i <= dc.ChoiceNesting; i++)
+                dc.Out(bullet);
             if (Condition != null)
             {
                 dc.Out("{ ");
@@ -1477,6 +1312,9 @@ namespace inkdc
             }
             if (InnerContent != null)
             {
+                if (Choice.isInvisibleDefault
+                    && InnerContent.FirstOrDefault() is CompiledObject { Obj: StringValue { isNewline: true } })
+                    dc.Out("->");
                 dc.ChoiceNesting++;
                 InnerContent.Decompile(dc);
                 dc.ChoiceNesting--;
@@ -1499,39 +1337,45 @@ namespace inkdc
 
     class WeaveData : ICompiledStructure
     {
-        public WeaveData(List<ChoiceData> choices, CompiledContainer gatherContent, Path outerGatherPath)
+        public WeaveData(List<ChoiceData> choices, GatherData gather)
         {
             Choices = choices;
-            GatherContent = gatherContent;
-            OuterGatherPath = outerGatherPath;
+            Gather = gather;
         }
 
         public List<ChoiceData> Choices { get; }
-        public CompiledContainer GatherContent { get; set; }
-        public Path OuterGatherPath { get; }
+        public GatherData Gather { get; }
 
         public void Decompile(StoryDecompiler dc)
         {
             foreach (var choice in Choices)
-            {
                 choice.Decompile(dc);
-            }
-            if (GatherContent != null && !IsGeneratedGather(GatherContent))
-            {
-                for (int i = 0; i < dc.ChoiceNesting; i++)
-                {
-                    dc.Out("- ");
-                }
-                dc.Out("- ");
-                GatherContent.Decompile(dc);
-            }
+            Gather?.Decompile(dc);
+        }
+    }
+
+    class GatherData : ICompiledStructure
+    {
+        public GatherData(string label, CompiledContainer content)
+        {
+            Label = label;
+            Content = content;
         }
 
-        private bool IsGeneratedGather(CompiledContainer containerRange)
+        public string Label { get; }
+        public CompiledContainer Content { get; }
+
+        public void Decompile(StoryDecompiler dc)
         {
-            return containerRange.Count == 1 &&
-                containerRange.At(0) is CompiledObject obj &&
-                obj.Obj.IsControlCommand(ControlCommand.CommandType.Done);
+            if (Label == null && Content.Count == 1 && Content.At(0) is CompiledObject obj
+                && obj.Obj.IsControlCommand(ControlCommand.CommandType.Done) && dc.IsGeneratedDone(obj.Obj))
+                return;
+            dc.EnsureNewLine();
+            for (int i = 0; i <= dc.ChoiceNesting; i++)
+                dc.Out("- ");
+            if (Label != null)
+                dc.Out($"({Label}) ");
+            Content.Decompile(dc);
         }
     }
 
