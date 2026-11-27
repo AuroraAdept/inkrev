@@ -21,6 +21,7 @@ namespace inkdc
         private readonly HashSet<(Container Container, int Start, int End)> activeRanges = new();
         private bool inTagLine;
         private bool inQuotedString;
+        internal bool InInlineLogic { get; private set; }
         public int ChoiceNesting { get; set; }
         public Dictionary<string, CallSignature> Signatures = new();
 
@@ -33,6 +34,7 @@ namespace inkdc
             externalParameters.Clear();
             gatherScopes.Clear();
             weaveAddresses.Clear();
+            PrepareChoiceLabels();
             Container mainContentContainer = Story.mainContentContainer;
             var namedContent = mainContentContainer.namedOnlyContent;
             var sections = new List<ICompiledStructure>();
@@ -108,20 +110,18 @@ namespace inkdc
                 throw new NotSupportedException("Cannot emit an unresolved divert target");
 
             // The runtime resolves a relative divert to its first instruction. Ink source
-            // addresses that location by the enclosing named knot, stitch or gather.
-            int end = target.length;
-            while (end > 0 && target.GetComponent(end - 1).index == 0)
-                end--;
+            // addresses that location by its named entry point.
+            int end = EntryPathLength(target);
             if (end == 0)
                 throw new NotSupportedException($"Unnamed divert target '{target}'");
 
-            if (weaveAddresses.Count != 0 && !target.GetComponent(end - 1).isIndex)
+            if ((weaveAddresses.Count != 0 || choiceLabels.Count != 0)
+                && ResolveNamedEntry(target, end) is Container weavePoint)
             {
-                var entry = end == target.length ? target
-                    : new Path(Enumerable.Range(0, end).Select(target.GetComponent));
-                if (Story.ContentAtPath(entry).correctObj is Container weavePoint
-                    && weaveAddresses.TryGetValue(weavePoint, out string sourceAddress))
+                if (weaveAddresses.TryGetValue(weavePoint, out string sourceAddress))
                     return sourceAddress;
+                if (choiceLabels.TryGetValue(weavePoint, out string label))
+                    return QualifyLabel(weavePoint, label);
             }
 
             var names = new string[end];
@@ -136,12 +136,10 @@ namespace inkdc
         }
 
         internal string FormatDivertTarget(DivertTargetValue target)
-        {
-            var path = target.targetPath;
-            if (path?.isRelative == true)
-                path = target.ResolvePath(path).correctObj?.path;
-            return FormatTargetPath(path);
-        }
+            => FormatTargetPath(AbsolutePath(target, target.targetPath));
+
+        internal string FormatReadCount(VariableReference reference)
+            => FormatTargetPath(AbsolutePath(reference, reference.pathForCount));
 
         internal bool TryWriteListDeclaration(string name, ICompiledStructure initializer)
         {
@@ -215,6 +213,33 @@ namespace inkdc
             }
             Out("\"");
         }
+
+        internal void WriteInlineLogic(CompiledContainer body)
+        {
+            bool previous = InInlineLogic;
+            InInlineLogic = true;
+            try
+            {
+                for (int i = 0; i < body.Count; i++)
+                {
+                    var item = body.At(i);
+                    if (item is DivertStatement { IsTunnel: true } tunnel && i + 1 < body.Count
+                        && IsInlineDivertContinuation(body.At(i + 1)))
+                        tunnel.Decompile(this, followedByDivert: true);
+                    else
+                        item.Decompile(this);
+                }
+            }
+            finally
+            {
+                InInlineLogic = previous;
+            }
+        }
+
+        private static bool IsInlineDivertContinuation(ICompiledStructure item)
+            => item is DivertStatement { IsThread: false } or TunnelOnwardsStatement
+                or CompiledObject { Obj: ControlCommand { commandType:
+                    ControlCommand.CommandType.End or ControlCommand.CommandType.Done } };
 
         internal void WriteText(string text)
         {
@@ -762,12 +787,12 @@ namespace inkdc
             {
                 if (controlCommand.commandType == ControlCommand.CommandType.End)
                 {
-                    dc.Out("-> END\n");
+                    dc.Out(dc.InInlineLogic ? "-> END" : "-> END\n");
                 }
                 else if (controlCommand.commandType == ControlCommand.CommandType.Done)
                 {
                     if (!dc.IsGeneratedDone(Obj))
-                        dc.Out("-> DONE\n");
+                        dc.Out(dc.InInlineLogic ? "-> DONE" : "-> DONE\n");
                 }
                 else
                 {
@@ -982,7 +1007,7 @@ namespace inkdc
             }
             else
             {
-                dc.Out(varRef.pathStringForCount);
+                dc.Out(dc.FormatReadCount(varRef));
             }
         }
     }
@@ -1100,7 +1125,9 @@ namespace inkdc
         public bool HasVariableTarget => divert.hasVariableTarget;
         public ICompiledStructure[] Parameters { get; }
 
-        public void Decompile(StoryDecompiler dc)
+        public void Decompile(StoryDecompiler dc) => Decompile(dc, followedByDivert: false);
+
+        internal void Decompile(StoryDecompiler dc, bool followedByDivert)
         {
             if (!IsGeneratedDivert(dc))
             {
@@ -1133,11 +1160,12 @@ namespace inkdc
                     }
                     dc.Out(")");
                 }
-                if (IsTunnel)
-                {
+                if (followedByDivert)
+                    dc.Out(" ");
+                else if (IsTunnel)
                     dc.Out(" ->");
-                }
-                dc.Out("\n");
+                if (!dc.InInlineLogic)
+                    dc.Out("\n");
             }
         }
 
@@ -1273,9 +1301,10 @@ namespace inkdc
 
     class ChoiceData : ICompiledStructure
     {
-        public ChoiceData(ChoicePoint choice)
+        public ChoiceData(ChoicePoint choice, string label)
         {
             Choice = choice;
+            Label = label;
         }
 
         public CompiledContainer StartContent { get; set; }
@@ -1283,12 +1312,15 @@ namespace inkdc
         public ICompiledStructure Condition { get; set; }
         public CompiledContainer InnerContent { get; set; }
         public ChoicePoint Choice { get; }
+        public string Label { get; }
 
         public void Decompile(StoryDecompiler dc)
         {
             string bullet = Choice.onceOnly ? "* " : "+ ";
             for (int i = 0; i <= dc.ChoiceNesting; i++)
                 dc.Out(bullet);
+            if (Label != null)
+                dc.Out($"({Label}) ");
             if (Condition != null)
             {
                 dc.Out("{ ");
@@ -1439,6 +1471,7 @@ namespace inkdc
 
         public void Decompile(StoryDecompiler dc)
         {
+            bool multiline = IsMultiline();
             dc.Out("{");
             if (Discriminator != null)
             {
@@ -1454,11 +1487,11 @@ namespace inkdc
                 }
                 Conditions[i].Decompile(dc);
                 dc.Out(":");
-                Branches[i].Decompile(dc);
+                WriteBranch(Branches[i]);
             }
             if (Branches.Count > Conditions.Count) 
             {
-                if (IsMultiline())
+                if (multiline)
                 {
                     dc.EnsureNewLine();
                     dc.Out("- else:");
@@ -1467,13 +1500,21 @@ namespace inkdc
                 {
                     dc.Out("|");
                 }
-                Branches[Branches.Count - 1].Decompile(dc);
+                WriteBranch(Branches[Branches.Count - 1]);
             }
-            if (IsMultiline())
+            if (multiline)
             {
                 dc.EnsureNewLine();
             }
             dc.Out("}");
+
+            void WriteBranch(CompiledContainer branch)
+            {
+                if (multiline)
+                    branch.Decompile(dc);
+                else
+                    dc.WriteInlineLogic(branch);
+            }
         }
 
         private bool IsMultiline()

@@ -10,6 +10,7 @@ namespace inkdc
     {
         private readonly Dictionary<Container, Container> gatherScopes = new();
         private readonly Dictionary<Container, string> weaveAddresses = new();
+        private readonly Dictionary<Container, string> choiceLabels = new();
         private Dictionary<Container, string> flowAddresses;
 
         private static int FindChoiceIndex(Container container, int index, int limit)
@@ -39,8 +40,10 @@ namespace inkdc
             if (choiceIndex == index && (choice.hasStartContent || choice.hasChoiceOnlyContent || choice.hasCondition))
                 throw new NotSupportedException($"Choice has no operand evaluation at {container.path}");
 
+            var choiceTarget = Story.ContentAtPath(choice.pathOnChoice).correctObj as Container
+                ?? throw new NotSupportedException($"Missing choice target {choice.pathOnChoice}");
             // An invisible default with no operands is encoded as the ChoicePoint alone.
-            var result = new ChoiceData(choice);
+            var result = new ChoiceData(choice, choiceLabels.GetValueOrDefault(choiceTarget));
             var cursor = new ContainerCursor(container, index + 1);
             if (choice.hasStartContent)
             {
@@ -62,8 +65,6 @@ namespace inkdc
             if (choice.hasCondition)
                 result.Condition = AnalyzeExpression(container, cursor.Index, evaluationEnd);
 
-            var choiceTarget = Story.ContentAtPath(choice.pathOnChoice).correctObj as Container
-                ?? throw new NotSupportedException($"Missing choice target {choice.pathOnChoice}");
             var targetCursor = new ContainerCursor(choiceTarget);
             if (choice.hasStartContent)
                 targetCursor.SkipToLabel("$r2");
@@ -218,6 +219,109 @@ namespace inkdc
                         flowAddresses.Add(stitch, $"{knotName}.{name}");
             }
             return flowAddresses;
+        }
+
+        private void PrepareChoiceLabels()
+        {
+            choiceLabels.Clear();
+            var candidates = new HashSet<Container>();
+            var references = new HashSet<Container>();
+            var usedNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var obj in RuntimeObjects())
+            {
+                switch (obj)
+                {
+                    case ChoicePoint choice when Story.ContentAtPath(choice.pathOnChoice).correctObj is Container body:
+                        candidates.Add(body);
+                        break;
+                    case Divert { isExternal: true } external:
+                        usedNames.Add(external.targetPath?.componentsString);
+                        break;
+                    case Divert { hasVariableTarget: false } edge:
+                        CollectReference(edge.targetPath);
+                        break;
+                    case DivertTargetValue target:
+                        CollectReference(AbsolutePath(target, target.targetPath));
+                        break;
+                    case VariableReference { pathForCount: not null } count:
+                        CollectReference(AbsolutePath(count, count.pathForCount));
+                        break;
+                    case VariableReference variable:
+                        usedNames.Add(variable.name);
+                        break;
+                    case VariableAssignment assignment:
+                        usedNames.Add(assignment.variableName);
+                        break;
+                    case VariablePointerValue pointer:
+                        usedNames.Add(pointer.variableName);
+                        break;
+                    case Container { hasValidName: true } container:
+                        usedNames.Add(container.name);
+                        break;
+                }
+            }
+
+            if (Story.listDefinitions != null)
+                foreach (var list in Story.listDefinitions.lists)
+                    foreach (var item in list.items.Keys)
+                        usedNames.Add(item.itemName);
+
+            // The compiler stores choice bodies under c-N and discards author labels.
+            // Restore labels for bodies that are referenced independently of the choice.
+            int next = 0;
+            foreach (var body in candidates.Where(references.Contains)
+                         .OrderBy(target => target.path.componentsString, StringComparer.Ordinal))
+            {
+                string label;
+                do
+                    label = $"inkdc_choice_{++next}";
+                while (!usedNames.Add(label));
+                choiceLabels.Add(body, label);
+            }
+
+            void CollectReference(Path path)
+            {
+                if (path != null && !path.isRelative
+                    && ResolveNamedEntry(path, EntryPathLength(path)) is Container entry)
+                    references.Add(entry);
+            }
+        }
+
+        private IEnumerable<Ink.Runtime.Object> RuntimeObjects()
+        {
+            var pending = new Stack<Ink.Runtime.Object>();
+            pending.Push(Story.mainContentContainer);
+            while (pending.TryPop(out var obj))
+            {
+                yield return obj;
+                if (obj is not Container container)
+                    continue;
+                foreach (var child in container.content)
+                    pending.Push(child);
+                if (container.namedOnlyContent is { } named)
+                    foreach (var child in named.Values)
+                        pending.Push(child);
+            }
+        }
+
+        private static Path AbsolutePath(Ink.Runtime.Object origin, Path path)
+            => path?.isRelative == true ? origin.ResolvePath(path).correctObj?.path : path;
+
+        private static int EntryPathLength(Path path)
+        {
+            int end = path.length;
+            while (end > 0 && path.GetComponent(end - 1).index == 0)
+                end--;
+            return end;
+        }
+
+        private Container ResolveNamedEntry(Path path, int length)
+        {
+            if (length == 0 || path.GetComponent(length - 1).isIndex)
+                return null;
+            var entry = length == path.length ? path
+                : new Path(Enumerable.Range(0, length).Select(path.GetComponent));
+            return Story.ContentAtPath(entry).correctObj as Container;
         }
     }
 }
