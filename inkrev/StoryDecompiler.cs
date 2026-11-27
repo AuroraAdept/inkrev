@@ -6,7 +6,7 @@ using System.Linq;
 using System.Text;
 using Ink.Runtime;
 
-namespace inkdc
+namespace inkrev
 {
     public partial class StoryDecompiler
     {

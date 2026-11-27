@@ -1,25 +1,38 @@
-# inkdc
+# inkrev
 
-inkdc reconstructs editable Ink from compiled story JSON. It uses the official Ink runtime classes to decode the JSON. It handles common Ink v20 expressions, quoted sequences, lists, choices, external declarations and diverts, including thread arguments. Author comments and `INCLUDE` filenames require the original source files.
+inkrev reconstructs editable `.ink` source from Ink v20 story JSON. It reads the compiled instructions through the official Ink runtime and writes a single source file with choices, diverts, expressions, lists, sequences and external declarations. The project builds on [yole/inkdc](https://github.com/yole/inkdc).
 
-## Build and run
+## Build
 
-Use the .NET 8 SDK and an [Ink v1.0.0 checkout](https://github.com/inkle/ink/releases/tag/v1.0.0), which reads and writes Ink v20. From the inkdc repository root, put Ink next to this checkout or pass `-p:InkSourceRoot=/absolute/path/to/ink` when building.
+Install the .NET 8 SDK and place the official [Ink v1.0.0 source](https://github.com/inkle/ink/releases/tag/v1.0.0) next to this checkout. Run these commands from the `inkrev` repository root.
 
 ```sh
 git clone --depth 1 --branch v1.0.0 https://github.com/inkle/ink.git ../ink
-dotnet build inkdc/inkdc.csproj -c Release
-dotnet inkdc/bin/Release/net8.0/inkdc.dll story.ink.json > story.ink
+dotnet build inkrev.sln -c Release
 ```
 
-The CLI writes reconstructed Ink to standard output. On detected unsupported input, it prints a diagnostic to standard error and exits with status 1.
+Pass `-p:InkSourceRoot=/absolute/path/to/ink` if the Ink checkout is elsewhere.
 
-## Test Ink v20
+## Usage
+
+```sh
+dotnet inkrev/bin/Release/net8.0/inkrev.dll story.ink.json > recovered.ink
+```
+
+inkrev writes the reconstructed source to standard output. If it detects unsupported input, it prints a diagnostic to standard error and exits with status 1.
+
+Compiled JSON omits author comments, `INCLUDE` filenames and some source labels. inkrev assigns replacement labels where necessary. A single-file reconstruction can also omit top-level newline instructions that the compiler added at include boundaries.
+
+## Round-trip tests
 
 ```sh
 python3 scripts/test_v20.py --ink-source ../ink --output test-results/ink-v20
 ```
 
-The test script builds the official `inklecate` compiler from the same release in a temporary directory. It compiles each `.ink` fixture, decompiles through the normal CLI, recompiles the result and compares the parsed JSON. It also reads the checked-in JSON snapshots and checks how the CLI reports an unsupported format version. The hand-authored `handcraftedCursorTrap` snapshot places its assignment inside the evaluation block. The paired Ink source provides the compiler's canonical form for that case.
+The suite builds the official `inklecate` compiler in a temporary directory. It compiles each fixture, decompiles the JSON with the inkrev CLI, recompiles the result and compares the parsed JSON. It also checks the saved JSON snapshots and rejection of a newer format version. The `handcraftedCursorTrap` snapshot uses the compiler's output from its paired source to normalize the hand-written assignment boundary.
 
 Use Python 3.10 or later. Omit `--ink-source` to fetch the pinned Ink release for a test run. If the SDK is outside `PATH`, pass `--dotnet /absolute/path/to/dotnet`. The optional output directory must be new and contains `results.json` and the fixtures' input and output files.
+
+## License
+
+MIT. See [LICENSE](LICENSE) for the copyright notices.

@@ -4,7 +4,7 @@ using System.Linq;
 using Ink.Runtime;
 using Command = Ink.Runtime.ControlCommand.CommandType;
 
-namespace inkdc
+namespace inkrev
 {
     public partial class StoryDecompiler
     {
@@ -274,7 +274,7 @@ namespace inkdc
             {
                 string label;
                 do
-                    label = $"inkdc_choice_{++next}";
+                    label = $"inkrev_choice_{++next}";
                 while (!usedNames.Add(label));
                 choiceLabels.Add(body, label);
             }

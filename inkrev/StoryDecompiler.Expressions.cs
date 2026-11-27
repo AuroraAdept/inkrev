@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using Ink.Runtime;
 using Command = Ink.Runtime.ControlCommand.CommandType;
 
-namespace inkdc
+namespace inkrev
 {
     public partial class StoryDecompiler
     {

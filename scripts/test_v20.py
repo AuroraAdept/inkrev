@@ -15,7 +15,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = ROOT / "inkdc" / "testcases"
+FIXTURES = ROOT / "inkrev" / "testcases"
 INK_COMMIT = "db81526ceeafb47890c0d22bfb75fd75ed18cfeb"
 
 
@@ -56,12 +56,12 @@ def build_tools(dotnet, ink_source, work, env):
             raise RuntimeError(f"Unexpected target framework setup in {project.name}")
         project.write_text(text, encoding="utf-8")
 
-    decompiler = work / "inkdc" / "inkdc"
-    shutil.copytree(ROOT / "inkdc", decompiler, ignore=shutil.ignore_patterns("bin", "obj", "testcases"))
+    decompiler = work / "inkrev" / "inkrev"
+    shutil.copytree(ROOT / "inkrev", decompiler, ignore=shutil.ignore_patterns("bin", "obj", "testcases"))
     config = work / "NuGet.Config"
     config.write_text("<configuration><packageSources><clear /></packageSources></configuration>\n",
                       encoding="utf-8")
-    projects = [ink / "inklecate" / "inklecate.csproj", decompiler / "inkdc.csproj"]
+    projects = [ink / "inklecate" / "inklecate.csproj", decompiler / "inkrev.csproj"]
     for project in projects:
         checked([dotnet, "build", project, "-c", "Release", "--nologo", "-v", "minimal",
                  f"-p:RestoreConfigFile={config}"], work, env, timeout=120)
@@ -121,7 +121,7 @@ def verify_rejection(dotnet, decompiler, output, env):
                        encoding="utf-8")
     trial = run([dotnet, decompiler, invalid], output, env)
     detail = trial.stderr.decode("utf-8", errors="replace").strip()
-    rejected = trial.returncode == 1 and not trial.stdout and bool(detail)
+    rejected = trial.returncode == 1 and not trial.stdout and detail.startswith("inkrev: ")
     return {"case": "unsupported-version", "input": "cli", "status": "pass" if rejected else "fail",
             "exit_code": trial.returncode, "message": detail}
 
@@ -141,7 +141,7 @@ def main():
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     try:
-        with tempfile.TemporaryDirectory(prefix="inkdc-v20-") as scratch:
+        with tempfile.TemporaryDirectory(prefix="inkrev-v20-") as scratch:
             work = Path(scratch)
             output = args.output.resolve() if args.output else work / "results"
             output.mkdir(parents=True, exist_ok=False)

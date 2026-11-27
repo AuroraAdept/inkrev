@@ -2,7 +2,7 @@
 using System.IO;
 using Ink.Runtime;
 
-namespace inkdc
+namespace inkrev
 {
     class Program
     {
@@ -10,7 +10,7 @@ namespace inkdc
         {
             if (args.Length == 0)
             {
-                Console.WriteLine("Usage: inkdc <JSON file>");
+                Console.WriteLine("Usage: inkrev <story.ink.json>");
                 return 0;
             }
 
@@ -28,7 +28,7 @@ namespace inkdc
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine($"inkdc: {ex.Message}");
+                    Console.Error.WriteLine($"inkrev: {ex.Message}");
                     return 1;
                 }
             }

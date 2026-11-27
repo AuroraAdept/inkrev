@@ -1,4 +1,4 @@
-VAR inkdc_choice_1 = 11
+VAR inkrev_choice_1 = 11
 VAR saved = -> museum.entrance.counter
 -> museum
 
@@ -8,7 +8,7 @@ VAR saved = -> museum.entrance.counter
 + (counter) Ask for[ current] information.
     This desk has been visited {counter} times.
     Last visit was {TURNS_SINCE(-> counter)} turns ago.
-    ~ inkdc_choice_1 = inkdc_choice_1 + 1
+    ~ inkrev_choice_1 = inkrev_choice_1 + 1
     -> END
 * [Use the bookmark] -> saved
 - -> END
