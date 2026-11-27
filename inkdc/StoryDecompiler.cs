@@ -1,13 +1,14 @@
 ﻿using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using Ink.Runtime;
 
 namespace inkdc
 {
-    public class StoryDecompiler
+    public partial class StoryDecompiler
     {
         public StoryDecompiler(Story story)
         {
@@ -15,51 +16,155 @@ namespace inkdc
         }
 
         public Story Story { get; }
-        private StringBuilder result = new StringBuilder();
+        private readonly StringBuilder result = new StringBuilder();
+        private readonly Dictionary<string, int> externalParameters = new();
+        private readonly HashSet<(Container Container, int Start, int End)> activeRanges = new();
+        private bool inTagLine;
         public int ChoiceNesting { get; set; }
         public Dictionary<string, CallSignature> Signatures = new();
 
         public string DecompileRoot()
         {
+            result.Clear();
+            ChoiceNesting = 0;
+            inTagLine = false;
+            Signatures.Clear();
+            externalParameters.Clear();
             Container mainContentContainer = Story.mainContentContainer;
-            if (mainContentContainer.namedOnlyContent != null)
+            var namedContent = mainContentContainer.namedOnlyContent;
+            if (namedContent != null && namedContent.TryGetValue("global decl", out var global)
+                && global is Container globals)
             {
-                Ink.Runtime.Object globalContainer;
-                if (mainContentContainer.namedOnlyContent.TryGetValue("global decl", out globalContainer))
-                {
-                    AnalyzeContainer(globalContainer as Container).Decompile(this);
-                }
+                // The compiler closes global initialisation with an END, independently of the story.
+                int end = globals.content.Count;
+                if (end > 0 && globals.content[end - 1].IsControlCommand(ControlCommand.CommandType.End))
+                    end--;
+                AnalyzeContainer(globals, 0, end).Decompile(this);
             }
             AnalyzeContainer(mainContentContainer).Decompile(this);
-            if (mainContentContainer.namedOnlyContent != null)
+            if (namedContent != null)
             {
-                foreach (string name in mainContentContainer.namedOnlyContent.Keys)
-                {
-                    if (name == "global decl")
-                    {
-                        continue;
-                    }
-                    var namedContent = mainContentContainer.namedOnlyContent[name];
-                    if (namedContent is Container namedContainer)
-                    {
+                foreach (var (name, value) in namedContent)
+                    if (name != "global decl" && value is Container namedContainer)
                         AnalyzeKnot(name, namedContainer).Decompile(this);
-                    }
-                }
             }
-            
+
+            var declarations = new StringBuilder();
+            foreach (var (name, arity) in externalParameters)
+            {
+                declarations.Append("EXTERNAL ").Append(name).Append('(');
+                for (int i = 0; i < arity; i++)
+                {
+                    if (i != 0)
+                        declarations.Append(", ");
+                    declarations.Append("arg").Append(i + 1);
+                }
+                declarations.Append(")\n");
+            }
+            result.Insert(0, declarations.ToString());
             return result.ToString();
         }
 
+        internal void RecordExternal(string name, int arity)
+        {
+            if (externalParameters.TryGetValue(name, out var existing) && existing != arity)
+                throw new NotSupportedException($"Inconsistent argument counts for external '{name}'");
+            externalParameters.TryAdd(name, arity);
+        }
+
+        internal string FormatTargetPath(Path target)
+        {
+            if (target == null || target.isRelative)
+                throw new NotSupportedException("Cannot emit an unresolved divert target");
+
+            // The runtime resolves a relative divert to its first instruction. Ink source
+            // addresses that same location by the enclosing named knot or stitch.
+            int end = target.length;
+            while (end > 0 && target.GetComponent(end - 1).index == 0)
+                end--;
+            if (end == 0)
+                throw new NotSupportedException($"Unnamed divert target '{target}'");
+
+            var names = new string[end];
+            for (int i = 0; i < end; i++)
+            {
+                var part = target.GetComponent(i);
+                if (part.isIndex || part.isParent || part.name.Contains('-'))
+                    throw new NotSupportedException($"Divert target '{target}' requires an Ink label");
+                names[i] = part.name;
+            }
+            return string.Join(".", names);
+        }
+
+        internal string FormatDivertTarget(DivertTargetValue target)
+        {
+            var path = target.targetPath;
+            if (path?.isRelative == true)
+                path = target.ResolvePath(path).correctObj?.path;
+            return FormatTargetPath(path);
+        }
+
+        internal bool TryWriteListDeclaration(string name, ICompiledStructure initializer)
+        {
+            if (initializer is not CompiledValue { Value: ListValue selected }
+                || Story.listDefinitions == null
+                || !Story.listDefinitions.TryListGetDefinition(name, out var definition))
+                return false;
+
+            if (selected.value.Any(item => !definition.items.TryGetValue(item.Key, out int number)
+                                           || number != item.Value))
+                throw new NotSupportedException($"Invalid starting items in list '{name}'");
+
+            Out($"LIST {name} = ");
+            bool first = true;
+            long next = 1;
+            foreach (var (item, number) in definition.items)
+            {
+                if (!first)
+                    Out(", ");
+                first = false;
+                Out(selected.value.ContainsKey(item) ? $"({item.itemName})" : item.itemName);
+                if (number != next)
+                    Out($" = {number.ToString(CultureInfo.InvariantCulture)}");
+                next = (long)number + 1;
+            }
+            Out("\n");
+            return true;
+        }
+
+        internal bool IsGeneratedDone(Ink.Runtime.Object instruction)
+        {
+            var parent = instruction.parent as Container;
+            return (parent == Story.mainContentContainer && ReferenceEquals(parent.content.LastOrDefault(), instruction))
+                || (IsGeneratedGatherName(parent?.name) && parent.content.Count == 1 && parent.path.head?.isIndex == true);
+        }
+
+        private static bool IsGeneratedGatherName(string name)
+            => name != null && name.StartsWith("g-", StringComparison.Ordinal)
+               && name.Length > 2 && name.Skip(2).All(char.IsDigit);
+
         public void Out(string text)
         {
+            if (inTagLine && text.Length != 0)
+            {
+                if (text[0] != '\n')
+                    result.Append('\n');
+                inTagLine = false;
+            }
             result.Append(text);
+        }
+
+        internal void WriteTag(string text)
+        {
+            result.Append(inTagLine ? " # " : "# ").Append(text);
+            inTagLine = true;
         }
 
         public void EnsureNewLine()
         {
             if (result.Length > 0 && result[result.Length - 1] != '\n')
             {
-                result.Append("\n");
+                Out("\n");
             }
         }
 
@@ -104,7 +209,7 @@ namespace inkdc
             bool isFunction = container.content.Exists(popFunctionFinder);
 
             CompiledContainer compiledContainer = AnalyzeContainer(container, startIndex);
-            if (IsDivertToFirstStitch(compiledContainer))
+            if (IsDivertToFirstStitch(compiledContainer, container))
             {
                 compiledContainer.RemoveAt(0);
             }
@@ -125,23 +230,42 @@ namespace inkdc
             return knot;
         }
 
-        bool IsDivertToFirstStitch(CompiledContainer container)
+        bool IsDivertToFirstStitch(CompiledContainer container, Container knot)
         {
-            if (container.Count != 1) return false;
-            if (container.At(0) is DivertStatement divertStatement)
-            {
-                return divertStatement.TargetPath.lastComponent.index == 0;
-            }
-            return false;
+            if (container.Count != 1 || container.At(0) is not DivertStatement divert
+                || divert.HasVariableTarget || divert.IsThread || divert.IsTunnel || divert.Parameters.Length != 0)
+                return false;
+
+            var firstStitch = knot.namedOnlyContent?.Values.OfType<Container>().FirstOrDefault();
+            if (firstStitch == null)
+                return false;
+            var target = Story.ContentAtPath(divert.TargetPath).correctObj;
+            return ReferenceEquals(firstStitch, target)
+                || (divert.TargetPath.lastComponent?.index == 0 && ReferenceEquals(firstStitch, target?.parent));
         }
 
         public CompiledContainer AnalyzeContainer(Container container, int index = 0, int endIndex = -1)
         {
-            List<ICompiledStructure> result = new();
-            if (endIndex < 0)
-            {
+            if (endIndex == -1)
                 endIndex = container.content.Count;
+            if (index < 0 || index > endIndex || endIndex > container.content.Count)
+                throw new NotSupportedException($"Invalid content range in container '{container.path}'");
+            var range = (container, index, endIndex);
+            if (!activeRanges.Add(range))
+                throw new NotSupportedException($"Recursive content reconstruction at '{container.path}'");
+            try
+            {
+                return AnalyzeRange(container, index, endIndex);
             }
+            finally
+            {
+                activeRanges.Remove(range);
+            }
+        }
+
+        private CompiledContainer AnalyzeRange(Container container, int index, int endIndex)
+        {
+            List<ICompiledStructure> result = new();
             while (index < endIndex)
             {
                 var weave = AnalyzeWeave(container, ref index);
@@ -164,7 +288,7 @@ namespace inkdc
                         result.Add(switchStatement);
                         continue;
                     }
-                    var choice = AnalyzeChoice(container, ref index);
+                    var choice = AnalyzeChoice(container, ref index, endIndex);
                     if (choice != null)
                     {
                         result.Add(choice);
@@ -188,7 +312,7 @@ namespace inkdc
                         result.Add(divert);
                         continue;
                     }
-                    var embedded = AnalyzeEmbeddedExpression(container, ref index);
+                    var embedded = AnalyzeEmbeddedExpression(container, ref index, endIndex);
                     if (embedded != null)
                     {
                         result.AddRange(embedded);
@@ -201,7 +325,7 @@ namespace inkdc
                 }
                 else if (container.content[index].IsControlCommand(ControlCommand.CommandType.StartThread))
                 {
-                    if (container.content[index+1] is Divert divert)
+                    if (index + 1 < endIndex && container.content[index + 1] is Divert divert)
                     {
                         index++;
                         result.Add(new DivertStatement(divert.targetPath,
@@ -228,25 +352,29 @@ namespace inkdc
             return new CompiledContainer(result);
         }
 
-        ChoiceData AnalyzeChoice(Container container, ref int index)
+        ChoiceData AnalyzeChoice(Container container, ref int index, int endIndex = -1)
         {
-            if (!container.content[index].IsControlCommand(ControlCommand.CommandType.EvalStart))
+            var content = container.content;
+            if (endIndex < 0)
+                endIndex = content.Count;
+            if (index >= endIndex || !content[index].IsControlCommand(ControlCommand.CommandType.EvalStart))
             {
                 return null;
             }
-            var content = container.content;
-            var choiceStart = index;
-            var choicePointIndex = content.FindIndex(choiceStart, (x) => x is ChoicePoint);
-            if (choicePointIndex < 0) return null;
+            int evalEnd = FindMatchingEnd(container, index, endIndex,
+                ControlCommand.CommandType.EvalStart, ControlCommand.CommandType.EvalEnd);
+            int choicePointIndex = evalEnd + 1;
+            if (evalEnd < 0 || choicePointIndex >= endIndex || content[choicePointIndex] is not ChoicePoint choicePoint)
+                return null;
 
-            ChoicePoint choicePoint = (ChoicePoint)content[choicePointIndex];
             ChoiceData choiceData = new(choicePoint);
-            ContainerCursor cursor = new(container, choiceStart);
-            cursor.SkipControlCommand(ControlCommand.CommandType.EvalStart);
+            ContainerCursor cursor = new(container, index + 1);
 
             if (choicePoint.hasStartContent)
             {
-                Container startContentContainer = (Container)cursor.Container.namedContent["s"];
+                if (!container.namedContent.TryGetValue("s", out var startContent)
+                    || startContent is not Container startContentContainer)
+                    throw new NotSupportedException($"Missing choice start content at {container.path}");
                 // last element is divert to $r, need to skip it from decompilation
                 choiceData.StartContent = AnalyzeContainer(startContentContainer, 0, startContentContainer.content.Count - 1);
                 if (cursor.SkipToLabel("$r1"))
@@ -256,16 +384,17 @@ namespace inkdc
             }
             if (choicePoint.hasChoiceOnlyContent)
             {
-                cursor.SkipControlCommand(ControlCommand.CommandType.BeginString);
                 int startIndex = cursor.Index;
-                cursor.SkipToControlCommand(ControlCommand.CommandType.EndString);
-                choiceData.ChoiceOnlyContent = AnalyzeContainer(container, startIndex, cursor.Index - 1);
+                int stringEnd = FindMatchingEnd(container, startIndex, evalEnd,
+                    ControlCommand.CommandType.BeginString, ControlCommand.CommandType.EndString);
+                if (stringEnd < 0)
+                    throw new NotSupportedException($"Unclosed choice text at {container.path}");
+                choiceData.ChoiceOnlyContent = AnalyzeContainer(container, startIndex + 1, stringEnd);
+                cursor = new ContainerCursor(container, stringEnd + 1);
             }
             if (choicePoint.hasCondition)
             {
-                int startIndex = cursor.Index;
-                cursor.SkipToMatchingEvalEnd();
-                choiceData.Condition = AnalyzeExpression(container, startIndex, cursor.Index - 1);
+                choiceData.Condition = AnalyzeExpression(container, cursor.Index, evalEnd);
             }
 
             var target = Story.ContentAtPath(choicePoint.pathOnChoice).container;
@@ -277,6 +406,10 @@ namespace inkdc
                     targetCursor.SkipToLabel("$r2");
                 }
                 choiceData.InnerContent = AnalyzeContainer(target, targetCursor.Index);
+            }
+            else
+            {
+                throw new NotSupportedException($"Missing choice target {choicePoint.pathOnChoice}");
             }
 
             index = choicePointIndex + 1;
@@ -323,7 +456,10 @@ namespace inkdc
             if (maybeGatherPath != null)
             {
                 SearchResult searchResult = Story.ContentAtPath(maybeGatherPath);
-                if (searchResult.correctObj != null)
+                var gatherContainer = searchResult.container ?? searchResult.correctObj?.parent as Container;
+                // Compiled weaves use anonymous gather names. A shared divert to a different
+                // knot is ordinary source code and must not be pulled into the weave.
+                if (searchResult.correctObj != null && IsGeneratedGatherName(gatherContainer?.name))
                 {
                     foreach (var choice in choices)
                     {
@@ -340,7 +476,6 @@ namespace inkdc
                             }
                         }
                     }
-                    var gatherContainer = searchResult.container != null ? searchResult.container : searchResult.correctObj.parent as Container;
                     var gatherIndex = searchResult.container != null ? 0 : maybeGatherPath.lastComponent.index;
                     gatherContent = AnalyzeContainer(gatherContainer, gatherIndex);
                     outerGatherPath = maybeGatherPath;
@@ -352,7 +487,7 @@ namespace inkdc
 
         Path ExtractGatherPath(ChoiceData choice)
         {
-            if (choice.InnerContent.Count == 0) return null;
+            if (choice.InnerContent == null || choice.InnerContent.Count == 0) return null;
             if (choice.InnerContent.Last() is DivertStatement divert)
             {
                 return divert.TargetPath;
@@ -368,10 +503,10 @@ namespace inkdc
 
         WeaveData LastWeaveForChoice(ChoiceData choice)
         {
-            if (choice.InnerContent.Last() is CompiledContainer container &&
-                container.At(container.Count - 1) is WeaveData weaveData)
+            if (choice.InnerContent?.Last() is CompiledContainer container &&
+                container.Last() is WeaveData weaveData)
             {
-                while (weaveData.GatherContent.Last() is WeaveData nextWeaveData)
+                while (weaveData.GatherContent?.Last() is WeaveData nextWeaveData)
                 {
                     weaveData = nextWeaveData;
                 }
@@ -446,9 +581,11 @@ namespace inkdc
             List<CompiledContainer> branches = new();
             while (cursor.Current is Container nestedContainer)
             {
-                if (nestedContainer.content[0] is Divert divert)
+                if (nestedContainer.content.FirstOrDefault() is Divert divert)
                 {
                     var branchContainer = divert.targetPointer.container;
+                    if (branchContainer == null || branchContainer.content.Count == 0)
+                        return null;
                     // last element is divert to rejoin target
                     branches.Add(AnalyzeContainer(branchContainer, 0, branchContainer.content.Count - 1));
                 }
@@ -473,6 +610,7 @@ namespace inkdc
         {
             var branches = new List<CompiledContainer>();
             var conditions = new List<ICompiledStructure>();
+            int nextIndex = index;
             for (int curIndex = index;
                 curIndex < container.content.Count && container.content[curIndex] is Container child;
                 curIndex++)
@@ -509,7 +647,7 @@ namespace inkdc
                         var branchContainer = divert.targetPointer.container;
                         // last element is divert to rejoin target; first element is 'pop' if discriminator is specified
                         branches.Add(AnalyzeContainer(branchContainer, discriminator != null ? 1 : 0, branchContainer.content.Count - 1));
-                        index = curIndex + 1;
+                        nextIndex = curIndex + 1;
                     }
                     else
                     {
@@ -521,7 +659,7 @@ namespace inkdc
                     var branchContainer = divert.targetPointer.container;
                     // last element is divert to rejoin target; first element is 'pop' if discriminator is specified
                     branches.Add(AnalyzeContainer(branchContainer, discriminator != null ? 1 : 0, branchContainer.content.Count - 1));
-                    index = curIndex + 1;
+                    nextIndex = curIndex + 1;
                     break;
                 }
                 else
@@ -532,17 +670,19 @@ namespace inkdc
 
             if (branches.Count > 0)
             {
-                if (branches.Count == conditions.Count)
+                if (discriminator != null && branches.Count == conditions.Count
+                    && nextIndex < container.content.Count
+                    && container.content[nextIndex].IsControlCommand(ControlCommand.CommandType.PopEvaluatedValue))
                 {
-                    // we have no else case, which generates a branch but no condition
-                    // because we have no else, there's a bonus PopEvaluatedValue to clean up, which needs to be skipped
-                    index++;
+                    // A switch without an else branch discards the unmatched discriminator.
+                    nextIndex++;
                 }
-                if (index < container.content.Count &&
-                    container.content[index].IsControlCommand(ControlCommand.CommandType.NoOp))
+                if (nextIndex < container.content.Count &&
+                    container.content[nextIndex].IsControlCommand(ControlCommand.CommandType.NoOp))
                 {
-                    index++;
+                    nextIndex++;
                 }
+                index = nextIndex;
                 return new ConditionalData(conditions, branches, discriminator);
             }
             return null;
@@ -565,14 +705,19 @@ namespace inkdc
         {
             var endIndex = index;
             Stack<ICompiledStructure> stack = AnalyzeEvalBlock(container, ref endIndex);
-            if (stack == null) return null;
+            if (stack == null || endIndex >= container.content.Count) return null;
             if (container.content[endIndex].IsControlCommand(ControlCommand.CommandType.PopTunnel))
             {
                 index = endIndex + 1;
-                return new TunnelOnwardsStatement();
+                var destination = TakeValue(stack);
+                if (destination is VoidExpression && stack.Count == 0)
+                    return new TunnelOnwardsStatement(null, Array.Empty<ICompiledStructure>());
+                if (destination is CompiledValue { Value: DivertTargetValue target })
+                    return new TunnelOnwardsStatement(target, stack.Reverse().ToArray());
+                throw ExpressionError(container, endIndex, "Invalid tunnel return destination");
             }
             if (stack.Count == 0) return null;
-            if (container.content[endIndex] is Divert divert)
+            if (container.content[endIndex] is Divert divert && !divert.isConditional && !divert.isExternal)
             {
                 index = endIndex + 1;
                 return new DivertStatement(divert.targetPath,
@@ -586,226 +731,6 @@ namespace inkdc
                 return new StatementExpression(new ReturnStatement(stack.Pop()));
             }
             return null;
-        }
-
-        List<ICompiledStructure> AnalyzeEmbeddedExpression(Container container, ref int index)
-        {
-            var result = new List<ICompiledStructure>();
-            var cursor = new ContainerCursor(container, index);
-            cursor.SkipControlCommand(ControlCommand.CommandType.EvalStart);
-            while (true)
-            {
-                int initializerStartIndex = cursor.Index;
-                if (!cursor.SkipToVarAssign())
-                {
-                    break;
-                }
-                var varAssign = container.content[cursor.Index - 1] as VariableAssignment;
-                var endIndex = cursor.Index - 1;
-                if (container.content[endIndex - 1].IsControlCommand(ControlCommand.CommandType.EvalEnd))
-                {
-                    // eval end precedes varassign
-                    var initializer = AnalyzeExpression(container, initializerStartIndex, cursor.Index - 2);
-                    index = cursor.Index;
-                    return new() { new VariableAssignmentExpression(varAssign.variableName, initializer,
-                        varAssign.isGlobal, varAssign.isNewDeclaration) };
-                }
-                else
-                {
-                    var initializer = AnalyzeExpression(container, initializerStartIndex, cursor.Index - 1);
-                    result.Add(new VariableAssignmentExpression(varAssign.variableName, initializer,
-                        varAssign.isGlobal, varAssign.isNewDeclaration));
-                }
-            }
-
-            int expressionStart = cursor.Index;
-            if (!cursor.SkipToMatchingEvalEnd())
-            {
-                return null;
-            }
-            if (cursor.Index - expressionStart > 1)
-            {
-                if (cursor.Container.content[cursor.Index - 2].IsControlCommand(ControlCommand.CommandType.EvalOutput))
-                {
-                    result.Add(new EmbeddedExpression(AnalyzeExpression(container, expressionStart, cursor.Index - 2)));
-                }
-                else if (cursor.Container.content[cursor.Index - 2].IsControlCommand(ControlCommand.CommandType.PopEvaluatedValue))
-                {
-                    result.Add(new StatementExpression(AnalyzeExpression(container, expressionStart, cursor.Index - 2)));
-                }
-                else
-                {
-                    result.Add(new StatementExpression(AnalyzeExpression(container, expressionStart, cursor.Index - 1)));
-                }
-            }
-            index = cursor.Index;
-            return result;
-        }
-
-        public Stack<ICompiledStructure> AnalyzeEvalBlock(Container container, ref int index)
-        {
-            var cursor = new ContainerCursor(container, index);
-            if (!cursor.Current.IsControlCommand(ControlCommand.CommandType.EvalStart))
-            {
-                return null;
-            }
-            cursor.TakeNext();
-            int startIndex = cursor.Index;
-            if (!cursor.SkipToMatchingEvalEnd())
-            {
-                return null;
-            }
-            if (cursor.Index == startIndex + 1)
-            {
-                // EvalStart immediately followed by EvalEnd
-                return null;
-            }
-            Stack<ICompiledStructure> expression = AnalyzeExpressionStack(container, startIndex, cursor.Index - 1, true);
-            if (expression != null)
-            {
-                index = cursor.Index;
-            }
-            return expression;
-        }
-
-        public ICompiledStructure AnalyzeExpression(Container container, int startIndex, int endIndex, bool ignoreUnknown = false)
-        {
-            Stack<ICompiledStructure> stack = AnalyzeExpressionStack(container, startIndex, endIndex, ignoreUnknown);
-            if (stack == null) return null;
-            return stack.Pop();
-        }
-
-        public Stack<ICompiledStructure> AnalyzeExpressionStack(Container container, int startIndex, int endIndex, bool ignoreUnknown = false)
-        {
-            List<Ink.Runtime.Object> expression = container.content.GetRange(startIndex, endIndex - startIndex);
-            Stack<ICompiledStructure> stack = new();
-            foreach (Ink.Runtime.Object obj in expression)
-            {
-                if (obj is VariableReference varRef)
-                {
-                    stack.Push(new CompiledVarRef(varRef));
-                }
-                else if (obj is NativeFunctionCall call)
-                {
-                    if (call.name == "!")
-                    {
-                        var operand = stack.Pop();
-                        stack.Push(new UnaryExpression("not", operand));
-                    }
-                    else if (_binaryOperators.Contains(call.name))
-                    {
-                        BuildBinaryExpression(stack, call.name);
-                    }
-                    else if (call.name == "POW")
-                    {
-                        BuildFunctionCall(stack, "POW", 2);
-                    }
-                    else if (call.name == "INT" || call.name == "FLOOR" || call.name == "FLOAT" ||
-                        call.name == "LIST_COUNT" || call.name == "LIST_MIN" || call.name == "LIST_MAX" || call.name == "LIST_ALL" ||
-                        call.name == "LIST_RANDOM" || call.name == "LIST_RANGE")
-                    {
-                        BuildFunctionCall(stack, call.name, 1);
-                    }
-                    else
-                    {
-                        if (ignoreUnknown) return null;
-                        throw new NotSupportedException("Don't know how to decompile " + obj);
-                    }
-                }
-                else if (obj is Value)
-                {
-                    stack.Push(new CompiledValue(obj as Value));
-                }
-                else if (obj is ControlCommand controlCommand)
-                {
-                    if (controlCommand.commandType == ControlCommand.CommandType.ChoiceCount)
-                    {
-                        stack.Push(new FunctionCall("CHOICE_COUNT", new()));
-                    }
-                    else if (controlCommand.commandType == ControlCommand.CommandType.Turns)
-                    {
-                        stack.Push(new FunctionCall("TURNS", new()));
-                    }
-                    else if (controlCommand.commandType == ControlCommand.CommandType.TurnsSince)
-                    {
-                        BuildFunctionCall(stack, "TURNS_SINCE", 1);
-                    }
-                    else if (controlCommand.commandType == ControlCommand.CommandType.SeedRandom)
-                    {
-                        BuildFunctionCall(stack, "SEED_RANDOM", 1);
-                    }
-                    else if (controlCommand.commandType == ControlCommand.CommandType.Random)
-                    {
-                        BuildFunctionCall(stack, "RANDOM", 2);
-                    }
-                    else if (controlCommand.commandType == ControlCommand.CommandType.ListFromInt)
-                    {
-                        throw new NotSupportedException("ListFromInt is not supported");
-                    }
-                    else if (controlCommand.commandType == ControlCommand.CommandType.ListRange)
-                    {
-                        BuildFunctionCall(stack, "LIST_RANGE", 3);
-                    }
-                    else if (controlCommand.commandType == ControlCommand.CommandType.ListRandom)
-                    {
-                        BuildFunctionCall(stack, "LIST_RANDOM", 1);
-                    }
-                    else if (controlCommand.commandType == ControlCommand.CommandType.BeginString ||
-                        controlCommand.commandType == ControlCommand.CommandType.EndString)
-                    {
-                        // TODO ignore for now
-                    }
-                    else if (controlCommand.commandType == ControlCommand.CommandType.EvalOutput ||
-                        controlCommand.commandType == ControlCommand.CommandType.EvalEnd)
-                    {
-                        // end of eval context. nothing to do (i think)
-                    }
-                    else if (controlCommand.commandType == ControlCommand.CommandType.EvalStart)
-                    {
-                        ContainerCursor cursor = new(container, container.content.IndexOf(obj) + 1);
-                        int nestedStartIndex = cursor.Index;
-                        cursor.SkipToMatchingEvalEnd();
-                        stack.Push(AnalyzeExpression(container, nestedStartIndex, cursor.Index - 1));
-                    }
-                    else
-                    {
-                        if (ignoreUnknown) return null;
-                        throw new NotSupportedException("Don't know how to decompile " + obj);
-                    }
-                }
-                else if (obj is Ink.Runtime.Void)
-                {
-                    // TODO ignore for now
-                }
-                else if (obj is Divert divert && (divert.pushesToStack || divert.isExternal))
-                {
-                    if (divert.hasVariableTarget)
-                    {
-                        BuildFunctionCall(stack, divert.variableDivertName, 0, false);
-                        RecordCallSignature((FunctionCall)stack.Peek());
-                        //throw new NotSupportedException("Don't know how to decompile divert to unresolved container");
-                    }
-                    else
-                    {
-                        var callTarget = divert.targetPointer.container;
-                        //TODO: handle external functions with no ink fallback
-                        if (callTarget == null)
-                        {
-                            throw new NotSupportedException("Don't know how to decompile divert to unresolved container");
-                        }
-
-                        BuildFunctionCall(stack, callTarget.name, DetectArgCount(callTarget), divert.isExternal);
-                        RecordCallSignature((FunctionCall)stack.Peek());
-                    }
-                }
-                else
-                {
-                    if (ignoreUnknown) return null;
-                    throw new NotSupportedException("Don't know how to decompile " + obj);
-                }
-
-            }
-            return stack;
         }
 
         int DetectArgCount(Container container)
@@ -846,8 +771,8 @@ namespace inkdc
 
         void BuildBinaryExpression(Stack<ICompiledStructure> stack, string op)
         {
-            var operand1 = stack.Pop();
-            var operand2 = stack.Pop();
+            var operand1 = TakeValue(stack);
+            var operand2 = TakeValue(stack);
             stack.Push(new BinaryExpression(op, operand2, operand1));
         }
 
@@ -856,7 +781,7 @@ namespace inkdc
             var args = new List<ICompiledStructure>();
             for (int i = 0; i < argCount; i++)
             {
-                args.Insert(0, stack.Pop());
+                args.Insert(0, TakeValue(stack));
             }
             stack.Push(new FunctionCall(functionName, args, external));
         }
@@ -901,8 +826,16 @@ namespace inkdc
             }
             else if (Obj is ControlCommand controlCommand)
             {
-                if (controlCommand.commandType != ControlCommand.CommandType.Done &&
-                    controlCommand.commandType != ControlCommand.CommandType.End)
+                if (controlCommand.commandType == ControlCommand.CommandType.End)
+                {
+                    dc.Out("-> END\n");
+                }
+                else if (controlCommand.commandType == ControlCommand.CommandType.Done)
+                {
+                    if (!dc.IsGeneratedDone(Obj))
+                        dc.Out("-> DONE\n");
+                }
+                else
                 {
                     throw new NotSupportedException("Don't know how to decompile " + Obj);
                 }
@@ -913,8 +846,7 @@ namespace inkdc
             }
             else if (Obj is Tag tag)
             {
-                // TODO better tag handling
-                dc.Out($" {tag}\n");
+                dc.WriteTag(tag.text);
             }
             else
             {
@@ -942,7 +874,7 @@ namespace inkdc
 
         public int Count => content.Count;
         public ICompiledStructure At(int i) => content[i];
-        public ICompiledStructure Last() => content[content.Count - 1];
+        public ICompiledStructure Last() => content.Count == 0 ? null : content[content.Count - 1];
 
         public void RemoveAt(int index)
         {
@@ -987,27 +919,6 @@ namespace inkdc
             }
 
             dc.EnsureNewLine();
-            if (IsFunction && (signature?.IsExternal ?? false))
-            {
-                dc.Out("EXTERNAL ");
-                dc.Out(Name);
-                dc.Out("(");
-                //TODO DRY?: this is copied from below. maybe should be broken out? idk
-                for (int i = 0; i < Parameters.Count; i++)
-                {
-                    if (i > 0)
-                    {
-                        dc.Out(", ");
-                    }
-                    if (signature != null && signature.ParameterTypes[i] == ParameterType.Ref)
-                    {
-                        dc.Out("ref ");
-                    }
-                    dc.Out(Parameters[i]);
-                }
-                dc.Out(")");
-                dc.EnsureNewLine();
-            }
             dc.Out("== ");
             if (IsFunction || signature != null)
             {
@@ -1023,9 +934,13 @@ namespace inkdc
                     {
                         dc.Out(", ");
                     }
-                    if (signature != null && signature.ParameterTypes[i] == ParameterType.Ref)
+                    if (i < (signature?.ParameterTypes.Length ?? 0) && signature.ParameterTypes[i] == ParameterType.Ref)
                     {
                         dc.Out("ref ");
+                    }
+                    else if (i < (signature?.ParameterTypes.Length ?? 0) && signature.ParameterTypes[i] == ParameterType.Divert)
+                    {
+                        dc.Out("-> ");
                     }
                     dc.Out(Parameters[i]);
                 }
@@ -1085,84 +1000,71 @@ namespace inkdc
             Value = value;
         }
 
-        public Value Value { get; private set; }
+        public Value Value { get; }
 
         public void Decompile(StoryDecompiler dc)
         {
-            if (Value is DivertTargetValue divertTargetValue)
+            switch (Value)
             {
-                dc.Out("-> " + divertTargetValue.CompactPathString(divertTargetValue.targetPath));
+                case DivertTargetValue target:
+                    dc.Out("-> " + dc.FormatDivertTarget(target));
+                    break;
+                case StringValue text:
+                    new QuotedString(new() { new QuotedText(text.value) }).Decompile(dc);
+                    break;
+                case VariablePointerValue pointer:
+                    dc.Out(pointer.variableName);
+                    break;
+                case IntValue integer:
+                    dc.Out(integer.value.ToString(CultureInfo.InvariantCulture));
+                    break;
+                case FloatValue floating:
+                    dc.Out(FormatFloat(floating.value));
+                    break;
+                case ListValue list:
+                    WriteListLiteral(dc, list.value);
+                    break;
+                default:
+                    dc.Out(Value.ToString());
+                    break;
             }
-            else if (Value is StringValue stringValue)
-            {
-                dc.Out("\"" + stringValue + "\"");
-            }
-            else if (Value is VariablePointerValue pointerValue)
-            {
-                dc.Out(pointerValue.variableName);
-            }
-            else if (Value is ListValue listValue)
-            {
-                var varNameIndex = listValue.path.lastComponent.index + 1;
-                Container varParent = listValue.parent as Container;
-                var varContent = varParent.content[varNameIndex] as VariableAssignment;
-                var varName = varContent.variableName;
-                var valueOriginName = "";
-                if (listValue.value.originNames != null)
-                {
-                    valueOriginName = listValue.value.originNames[0];
-                } //This section i added is godawfull, but it works
+        }
 
-                if (varName == valueOriginName) 
-                {
-                    var origins = listValue.value.origins;
-                    if (origins == null || origins.Count == 0)
-                    {
-                        dc.Out("()");
-                    }
-                    else if (origins.Count == 1)
-                    {   
-                        //TODO surely there's a less convoluted way to do this?
-                        var stringifiedDefs = origins[0].items.Select(
-                            (kv, index) =>
-                            {
-                                var (item, value) = kv;
-                                string result = item.itemName;
-                                if (value != index + 1)
-                                {
-                                    result += $" = {value}";
-                                }
-                                if (listValue.value.Count > 0)
-                                {
-                                    foreach (var listitem in listValue.value)
-                                    {
-                                        var (litem, lvalue) = listitem;
-                                        if (litem.itemName == item.itemName)
-                                        {
-                                            result = "(" + result + ")";
-                                            continue;
-                                        }
-                                    }
-                                }
-                                return result;
-                            }
-                        );
-                        dc.Out(String.Join(", ", stringifiedDefs));
-                    }
-                    else
-                    {
-                        throw new NotSupportedException("Don't know how to decompile empty ListValues with multiple origins");
-                    }
-                }
-                else
-                {
-                    dc.Out("(" + Value.ToString() + ")");
-                }
-            }
-            else
+        private static void WriteListLiteral(StoryDecompiler dc, InkList list)
+        {
+            if (list.Count != 0)
             {
-                dc.Out(Value.ToString());
+                dc.Out("(" + string.Join(", ", list.Keys.Select(item => item.fullName)) + ")");
+                return;
             }
+            var origins = list.originNames;
+            if (origins?.Count > 1)
+                throw new NotSupportedException("Cannot emit an empty literal from multiple lists");
+            dc.Out((origins?.Count == 1 ? origins[0] : "") + "()");
+        }
+
+        private static string FormatFloat(float value)
+        {
+            if (!float.IsFinite(value))
+                throw new NotSupportedException("Ink has no literal for a non-finite number");
+            string text = value.ToString("R", CultureInfo.InvariantCulture);
+            int exponentStart = text.IndexOf('E');
+            if (exponentStart < 0)
+                return text.Contains('.') ? text : text + ".0";
+
+            // Ink v20 accepts decimal literals. Expand the round-trip representation rather
+            // than rounding the value to a fixed number of decimal places.
+            int exponent = int.Parse(text[(exponentStart + 1)..], CultureInfo.InvariantCulture);
+            string sign = text.StartsWith('-') ? "-" : "";
+            string mantissa = text[sign.Length..exponentStart];
+            int point = mantissa.IndexOf('.');
+            int position = (point < 0 ? mantissa.Length : point) + exponent;
+            string digits = mantissa.Replace(".", "");
+            if (position <= 0)
+                return sign + "0." + new string('0', -position) + digits;
+            if (position >= digits.Length)
+                return sign + digits + new string('0', position - digits.Length) + ".0";
+            return sign + digits.Insert(position, ".");
         }
     }
 
@@ -1267,6 +1169,8 @@ namespace inkdc
 
         public void Decompile(StoryDecompiler dc)
         {
+            if (IsExternal)
+                dc.RecordExternal(Name, Operands.Count);
             dc.Out(Name + "(");
             for (int i=0; i < Operands.Count; i++)
             {
@@ -1317,7 +1221,7 @@ namespace inkdc
                 }
                 else
                 {
-                    dc.Out(TargetPath.componentsString);
+                    dc.Out(dc.FormatTargetPath(TargetPath));
                 }
                 if (Parameters.Length != 0)
                 {
@@ -1348,11 +1252,13 @@ namespace inkdc
                 return false;
             }
             SearchResult searchResult = dc.Story.ContentAtPath(TargetPath);
-            if (searchResult.container != null && searchResult.container.IsDone())
+            return searchResult.correctObj switch
             {
-                return true;
-            }
-            return false;
+                Container target when target.IsDone() => dc.IsGeneratedDone(target.content[0]),
+                ControlCommand direct when direct.commandType == ControlCommand.CommandType.Done
+                    => dc.IsGeneratedDone(direct),
+                _ => false
+            };
         }
     }
 
@@ -1401,16 +1307,42 @@ namespace inkdc
 
         public void Decompile(StoryDecompiler dc)
         {
-            dc.Out("return ");
-            returnValue.Decompile(dc);
+            dc.Out("return");
+            if (returnValue is not VoidExpression)
+            {
+                dc.Out(" ");
+                returnValue.Decompile(dc);
+            }
         }
     }
 
     class TunnelOnwardsStatement : ICompiledStructure
     {
+        private readonly DivertTargetValue target;
+        private readonly ICompiledStructure[] arguments;
+
+        public TunnelOnwardsStatement(DivertTargetValue target, ICompiledStructure[] arguments)
+        {
+            this.target = target;
+            this.arguments = arguments;
+        }
+
         public void Decompile(StoryDecompiler dc)
         {
             dc.Out("->->");
+            if (target == null)
+                return;
+            dc.Out(" " + dc.FormatDivertTarget(target));
+            if (arguments.Length == 0)
+                return;
+            dc.Out("(");
+            for (int i = 0; i < arguments.Length; i++)
+            {
+                if (i != 0)
+                    dc.Out(", ");
+                arguments[i].Decompile(dc);
+            }
+            dc.Out(")");
         }
     }
 
@@ -1429,34 +1361,13 @@ namespace inkdc
             this.global = global;
             this.isDeclaration = isDeclaration;
         }
-        private bool IsOriginNameSame(ListValue lValue, String vName)
-        {
-            if (lValue.value.originNames != null)
-            {
-                return lValue.value.originNames[0] == vName;
-            }
-            return false;
-        }
-
         public void Decompile(StoryDecompiler dc)
         {
-            if (isDeclaration)
-            {
-                if (initializer is CompiledValue cv
-                    && cv.Value is ListValue listValue
-                    && (IsOriginNameSame(listValue, variableName) || listValue.value.Count == 0
-                    && listValue.value.origins != null))
-                {
-                    dc.Out("LIST ");
-                }
-                else 
-                {
-                    dc.Out(global ? "VAR " : "~ temp ");
-                }
-            }
-            else {
-                dc.Out("~ ");
-            }
+            dc.EnsureNewLine();
+            if (isDeclaration && global && dc.TryWriteListDeclaration(variableName, initializer))
+                return;
+
+            dc.Out(isDeclaration ? (global ? "VAR " : "~ temp ") : "~ ");
             dc.Out(variableName + " = ");
             initializer.Decompile(dc);
             dc.Out("\n");
@@ -1499,12 +1410,30 @@ namespace inkdc
                 ChoiceOnlyContent.Decompile(dc);
                 dc.Out("]");
             }
+            else if (StartContent != null && HasInlineInnerText(InnerContent))
+            {
+                // An empty pair of brackets keeps the suffix out of the displayed option.
+                dc.Out("[]");
+            }
             if (InnerContent != null)
             {
                 dc.ChoiceNesting++;
                 InnerContent.Decompile(dc);
                 dc.ChoiceNesting--;
             }
+        }
+
+        private static bool HasInlineInnerText(CompiledContainer container)
+        {
+            var first = container?.FirstOrDefault();
+            return first switch
+            {
+                CompiledObject { Obj: StringValue text } => !text.isNewline,
+                CompiledObject { Obj: Glue } => true,
+                EmbeddedExpression or ConditionalData or SequenceData => true,
+                CompiledContainer nested => HasInlineInnerText(nested),
+                _ => false
+            };
         }
     }
 
@@ -1658,7 +1587,8 @@ namespace inkdc
 
         private bool IsMultilineElement(ICompiledStructure element)
         {
-            if (element is VariableAssignmentExpression || element is StatementExpression)
+            if (element is VariableAssignmentExpression || element is StatementExpression
+                || element is CompiledObject { Obj: StringValue text } && text.value.Contains('\n'))
             {
                 return true;
             }
@@ -1694,7 +1624,7 @@ namespace inkdc
             return Index >= content.Count;
         }
 
-         public Ink.Runtime.Object Current => content[Math.Min(Index, content.Count - 1)];
+        public Ink.Runtime.Object Current => AtEnd() ? null : content[Index];
 
         public Ink.Runtime.Object TakeNext()
         {
@@ -1718,42 +1648,6 @@ namespace inkdc
             while (Index < content.Count)
             {
                 if (content[Index] is Container child && child.name == label)
-                {
-                    Index++;
-                    return true;
-                }
-                Index++;
-            }
-            return false;
-        }
-
-        public bool SkipToVarAssign()
-        {
-            for (int targetIndex = Index; targetIndex < content.Count; targetIndex++)
-            {
-                if (content[targetIndex].IsControlCommand(ControlCommand.CommandType.EvalStart))
-                {
-                    // don't go into another eval context looking for a varAssign
-                    // (there seem to be cases where it makes sense for the varAssign to be outside of the eval context though)
-                    // at the very least temp= assignments seem to happen post-EvalEnd?
-                    // e.g. something like `~ temp temp_var = some_func()` compiles to:
-                    //  "ev", {"f()": "some_func"}, "/ev", {"temp=": "temp_var"}
-                    return false;
-                }
-                if (content[targetIndex] is VariableAssignment)
-                {
-                    Index = targetIndex + 1;
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        public bool SkipToControlCommand(ControlCommand.CommandType commandType)
-        {
-            while (Index < content.Count)
-            {
-                if (content[Index] is ControlCommand command && command.commandType == commandType)
                 {
                     Index++;
                     return true;

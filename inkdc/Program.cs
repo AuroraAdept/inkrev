@@ -6,12 +6,12 @@ namespace inkdc
 {
     class Program
     {
-        static void Main(string[] args)
+        static int Main(string[] args)
         {
             if (args.Length == 0)
             {
                 Console.WriteLine("Usage: inkdc <JSON file>");
-                return;
+                return 0;
             }
 
             if (Directory.Exists(args[0]))
@@ -21,9 +21,19 @@ namespace inkdc
             }
             else
             {
-                var text = File.ReadAllText(args[0]);
-                Console.WriteLine(DecompileStory(text));
+                try
+                {
+                    var text = File.ReadAllText(args[0]);
+                    Console.WriteLine(DecompileStory(text));
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"inkdc: {ex.Message}");
+                    return 1;
+                }
             }
+
+            return 0;
         }
 
         private static string DecompileStory(string json)
