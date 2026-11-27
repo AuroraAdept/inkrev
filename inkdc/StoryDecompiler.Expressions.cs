@@ -59,8 +59,11 @@ namespace inkdc
         }
 
         public Stack<ICompiledStructure> AnalyzeEvalBlock(Container container, ref int index)
+            => AnalyzeEvalBlock(container, ref index, container.content.Count);
+
+        private Stack<ICompiledStructure> AnalyzeEvalBlock(Container container, ref int index, int limit)
         {
-            int end = FindMatchingEnd(container, index, container.content.Count, Command.EvalStart, Command.EvalEnd);
+            int end = FindMatchingEnd(container, index, limit, Command.EvalStart, Command.EvalEnd);
             if (end <= index + 1)
                 return null;
 
@@ -193,10 +196,23 @@ namespace inkdc
             var parts = new List<ICompiledStructure>();
             for (int i = start; i < end; i++)
             {
-                if (container.content[i] is StringValue text)
+                var item = container.content[i];
+                if (item is StringValue or Glue)
                 {
-                    parts.Add(new QuotedText(text.value));
+                    parts.Add(new CompiledObject(item));
                     continue;
+                }
+
+                // Ink keeps visit-counted sequences in their own container, even in a string.
+                if (item is Container sequenceContainer)
+                {
+                    int next = 0;
+                    var sequence = AnalyzeSequence(sequenceContainer, ref next);
+                    if (sequence != null && next == sequenceContainer.content.Count)
+                    {
+                        parts.Add(sequence);
+                        continue;
+                    }
                 }
 
                 int evaluationEnd = FindMatchingEnd(container, i, end, Command.EvalStart, Command.EvalEnd);
@@ -281,33 +297,6 @@ namespace inkdc
         }
 
         public void Decompile(StoryDecompiler dc)
-        {
-            dc.Out("\"");
-            foreach (var part in parts)
-                part.Decompile(dc);
-            dc.Out("\"");
-        }
-    }
-
-    internal sealed class QuotedText : ICompiledStructure
-    {
-        private readonly string text;
-
-        public QuotedText(string text)
-        {
-            this.text = text;
-        }
-
-        public void Decompile(StoryDecompiler dc)
-        {
-            if (text.Contains('\n') || text.Contains('\r'))
-                throw new NotSupportedException("A quoted Ink string cannot contain a line break");
-            foreach (char character in text)
-            {
-                if (character is '\\' or '"' or '{' or '}' or '<' or '>' or '#' or '|')
-                    dc.Out("\\");
-                dc.Out(character.ToString());
-            }
-        }
+            => dc.WriteQuotedString(parts);
     }
 }

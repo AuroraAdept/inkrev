@@ -1,6 +1,6 @@
 # inkdc
 
-inkdc reconstructs editable Ink from compiled story JSON. It uses the official Ink runtime classes to decode the JSON. Its source reconstruction handles common Ink v20 expressions, lists, choices, external declarations and diverts. Author comments and `INCLUDE` filenames require the original source files.
+inkdc reconstructs editable Ink from compiled story JSON. It uses the official Ink runtime classes to decode the JSON. It handles common Ink v20 expressions, quoted sequences, lists, choices, external declarations and diverts, including thread arguments. Author comments and `INCLUDE` filenames require the original source files.
 
 ## Build and run
 

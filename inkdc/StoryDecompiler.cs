@@ -20,6 +20,7 @@ namespace inkdc
         private readonly Dictionary<string, int> externalParameters = new();
         private readonly HashSet<(Container Container, int Start, int End)> activeRanges = new();
         private bool inTagLine;
+        private bool inQuotedString;
         public int ChoiceNesting { get; set; }
         public Dictionary<string, CallSignature> Signatures = new();
 
@@ -32,6 +33,7 @@ namespace inkdc
             externalParameters.Clear();
             Container mainContentContainer = Story.mainContentContainer;
             var namedContent = mainContentContainer.namedOnlyContent;
+            var sections = new List<ICompiledStructure>();
             if (namedContent != null && namedContent.TryGetValue("global decl", out var global)
                 && global is Container globals)
             {
@@ -39,15 +41,18 @@ namespace inkdc
                 int end = globals.content.Count;
                 if (end > 0 && globals.content[end - 1].IsControlCommand(ControlCommand.CommandType.End))
                     end--;
-                AnalyzeContainer(globals, 0, end).Decompile(this);
+                sections.Add(AnalyzeContainer(globals, 0, end));
             }
-            AnalyzeContainer(mainContentContainer).Decompile(this);
+            sections.Add(AnalyzeContainer(mainContentContainer));
             if (namedContent != null)
             {
                 foreach (var (name, value) in namedContent)
                     if (name != "global decl" && value is Container namedContainer)
-                        AnalyzeKnot(name, namedContainer).Decompile(this);
+                        sections.Add(AnalyzeKnot(name, namedContainer));
             }
+            // Parameter modes are encoded at call sites which can appear after a definition.
+            foreach (var section in sections)
+                section.Decompile(this);
 
             var declarations = new StringBuilder();
             foreach (var (name, arity) in externalParameters)
@@ -70,6 +75,29 @@ namespace inkdc
             if (externalParameters.TryGetValue(name, out var existing) && existing != arity)
                 throw new NotSupportedException($"Inconsistent argument counts for external '{name}'");
             externalParameters.TryAdd(name, arity);
+        }
+
+        internal void WriteParameterList(string name, IReadOnlyList<string> parameters)
+        {
+            if (parameters.Count == 0)
+                return;
+
+            Signatures.TryGetValue(name, out var signature);
+            Out("(");
+            for (int i = 0; i < parameters.Count; i++)
+            {
+                if (i > 0)
+                    Out(", ");
+                if (signature != null && i < signature.ParameterTypes.Length)
+                {
+                    if (signature.ParameterTypes[i] == ParameterType.Ref)
+                        Out("ref ");
+                    else if (signature.ParameterTypes[i] == ParameterType.Divert)
+                        Out("-> ");
+                }
+                Out(parameters[i]);
+            }
+            Out(")");
         }
 
         internal string FormatTargetPath(Path target)
@@ -160,6 +188,43 @@ namespace inkdc
             inTagLine = true;
         }
 
+        internal void WriteQuotedString(IEnumerable<ICompiledStructure> parts)
+        {
+            Out("\"");
+            bool wasQuoted = inQuotedString;
+            inQuotedString = true;
+            try
+            {
+                foreach (var part in parts)
+                    part.Decompile(this);
+            }
+            finally
+            {
+                inQuotedString = wasQuoted;
+            }
+            Out("\"");
+        }
+
+        internal void WriteText(string text)
+        {
+            if (!inQuotedString)
+            {
+                Out(text);
+                return;
+            }
+
+            if (text.Contains('\n') || text.Contains('\r'))
+                throw new NotSupportedException("A quoted Ink string cannot contain a line break");
+            var escaped = new StringBuilder(text.Length);
+            foreach (char character in text)
+            {
+                if (character is '\\' or '"' or '{' or '}' or '<' or '>' or '#' or '|')
+                    escaped.Append('\\');
+                escaped.Append(character);
+            }
+            Out(escaped.ToString());
+        }
+
         public void EnsureNewLine()
         {
             if (result.Length > 0 && result[result.Length - 1] != '\n')
@@ -223,7 +288,8 @@ namespace inkdc
                     if (namedContent is Container namedContainer)
                     {
                         (var stitchParameters, var stitchStartIndex) = FindParameters(namedContainer);
-                        knot.Stitches.Add(new CompiledStitch(stitchName, AnalyzeContainer(namedContainer, stitchStartIndex), stitchParameters));
+                        knot.Stitches.Add(new CompiledStitch(stitchName, $"{name}.{stitchName}",
+                            AnalyzeContainer(namedContainer, stitchStartIndex), stitchParameters));
                     }
                 }
             }
@@ -306,7 +372,7 @@ namespace inkdc
                         result.Add(conditional);
                         continue;
                     }
-                    var divert = AnalyzeEvalBlockAndFollowingOperation(container, ref index);
+                    var divert = AnalyzeEvalBlockAndFollowingOperation(container, ref index, endIndex);
                     if (divert != null)
                     {
                         result.Add(divert);
@@ -518,13 +584,12 @@ namespace inkdc
         SequenceData AnalyzeSequence(Container container, ref int index)
         {
             var cursor = new ContainerCursor(container, index);
-            cursor.SkipControlCommand(ControlCommand.CommandType.EvalStart);
+            if (!cursor.SkipControlCommand(ControlCommand.CommandType.EvalStart)
+                || !cursor.SkipControlCommand(ControlCommand.CommandType.VisitIndex))
+                return null;
+
             var cycle = false;
             var shuffle = false;
-            if (!cursor.SkipControlCommand(ControlCommand.CommandType.VisitIndex))
-            {
-                return null;
-            }
             if (cursor.Current is IntValue)
             {
                 cursor.TakeNext();
@@ -701,11 +766,11 @@ namespace inkdc
             return conditional;
         }
 
-        ICompiledStructure AnalyzeEvalBlockAndFollowingOperation(Container container, ref int index)
+        ICompiledStructure AnalyzeEvalBlockAndFollowingOperation(Container container, ref int index, int limit)
         {
             var endIndex = index;
-            Stack<ICompiledStructure> stack = AnalyzeEvalBlock(container, ref endIndex);
-            if (stack == null || endIndex >= container.content.Count) return null;
+            Stack<ICompiledStructure> stack = AnalyzeEvalBlock(container, ref endIndex, limit);
+            if (stack == null || endIndex >= limit) return null;
             if (container.content[endIndex].IsControlCommand(ControlCommand.CommandType.PopTunnel))
             {
                 index = endIndex + 1;
@@ -717,12 +782,19 @@ namespace inkdc
                 throw ExpressionError(container, endIndex, "Invalid tunnel return destination");
             }
             if (stack.Count == 0) return null;
-            if (container.content[endIndex] is Divert divert && !divert.isConditional && !divert.isExternal)
+
+            // The forked thread enters the target with these already-evaluated arguments.
+            bool isThread = container.content[endIndex].IsControlCommand(ControlCommand.CommandType.StartThread);
+            int divertIndex = isThread ? endIndex + 1 : endIndex;
+            if (divertIndex < limit && container.content[divertIndex] is Divert divert
+                && !divert.isConditional && !divert.isExternal)
             {
-                index = endIndex + 1;
+                if (!divert.hasVariableTarget && divert.targetPointer.container is Container { hasValidName: true } target)
+                    RecordSignature(FormatTargetPath(target.path), stack.Reverse(), isExternal: false, isFunction: false);
+                index = divertIndex + 1;
                 return new DivertStatement(divert.targetPath,
                     divert.pushesToStack && divert.stackPushType == PushPopType.Tunnel,
-                    false, divert.variableDivertName, divert.hasVariableTarget,
+                    isThread, divert.variableDivertName, divert.hasVariableTarget,
                     stack);
             }
             if (container.content[endIndex].IsControlCommand(ControlCommand.CommandType.PopFunction))
@@ -746,27 +818,42 @@ namespace inkdc
         }
 
         void RecordCallSignature(FunctionCall call)
-        {
-            ParameterType[] parameterTypes = new ParameterType[call.Operands.Count];
-            for (int i = 0; i < call.Operands.Count; i++)
-            {
-                ParameterType type = ParameterType.Regular;
-                if (call.Operands[i] is CompiledValue cv)
-                {
-                    if (cv.Value is DivertTargetValue)
-                    {
-                        type = ParameterType.Divert;
-                    }
-                    else if (cv.Value is VariablePointerValue)
-                    {
-                        type = ParameterType.Ref;
-                    }
-                }
+            => RecordSignature(call.Name, call.Operands, call.IsExternal, isFunction: true);
 
-                parameterTypes[i] = type;
+        private static ParameterType GetParameterType(ICompiledStructure argument)
+        {
+            return argument switch
+            {
+                CompiledValue { Value: DivertTargetValue } => ParameterType.Divert,
+                CompiledValue { Value: VariablePointerValue } => ParameterType.Ref,
+                _ => ParameterType.Regular
+            };
+        }
+
+        private void RecordSignature(string name, IEnumerable<ICompiledStructure> arguments, bool isExternal,
+            bool isFunction)
+        {
+            var operands = arguments.ToArray();
+            var modes = operands.Select(GetParameterType).ToArray();
+            var valueArguments = operands.Select(argument => argument is QuotedString
+                or CompiledValue { Value: not (DivertTargetValue or VariablePointerValue) }).ToArray();
+            if (Signatures.TryGetValue(name, out var previous) && previous.ParameterTypes.Length == modes.Length)
+            {
+                for (int i = 0; i < modes.Length; i++)
+                {
+                    if (modes[i] == ParameterType.Regular || previous.ParameterTypes[i] == ParameterType.Ref)
+                        modes[i] = previous.ParameterTypes[i];
+                    valueArguments[i] |= previous.ValueArguments[i];
+                }
+                isExternal |= previous.IsExternal;
+                isFunction |= previous.IsFunction;
             }
-            var signature = new CallSignature(parameterTypes, call.IsExternal);
-            Signatures.TryAdd(call.Name, signature);
+            // A plain parameter can receive a divert target as a value. A caller passing a
+            // regular literal to the same parameter rules out the narrower -> annotation.
+            for (int i = 0; i < modes.Length; i++)
+                if (modes[i] == ParameterType.Divert && valueArguments[i])
+                    modes[i] = ParameterType.Regular;
+            Signatures[name] = new CallSignature(modes, valueArguments, isExternal, isFunction);
         }
 
         void BuildBinaryExpression(Stack<ICompiledStructure> stack, string op)
@@ -795,13 +882,23 @@ namespace inkdc
     public enum ParameterType { Regular, Divert, Ref }
 
     public class CallSignature {
-        public CallSignature(ParameterType[] parameterTypes, bool isExternal) {
+        public CallSignature(ParameterType[] parameterTypes, bool isExternal)
+            : this(parameterTypes, new bool[parameterTypes.Length], isExternal, isFunction: true)
+        {
+        }
+
+        internal CallSignature(ParameterType[] parameterTypes, bool[] valueArguments, bool isExternal, bool isFunction)
+        {
             ParameterTypes = parameterTypes;
+            ValueArguments = valueArguments;
             IsExternal = isExternal;
+            IsFunction = isFunction;
         }
 
         public ParameterType[] ParameterTypes { get; }
+        internal bool[] ValueArguments { get; }
         public bool IsExternal { get; }
+        internal bool IsFunction { get; }
     }
 
     public interface ICompiledStructure
@@ -822,7 +919,7 @@ namespace inkdc
         {
             if (Obj is StringValue stringValue)
             {
-                dc.Out(stringValue.value);
+                dc.WriteText(stringValue.value);
             }
             else if (Obj is ControlCommand controlCommand)
             {
@@ -912,40 +1009,15 @@ namespace inkdc
 
         public void Decompile(StoryDecompiler dc)
         {
-            CallSignature signature;
-            if (!dc.Signatures.TryGetValue(Name, out signature))
-            {
-                signature = null;
-            }
-
+            dc.Signatures.TryGetValue(Name, out var signature);
             dc.EnsureNewLine();
             dc.Out("== ");
-            if (IsFunction || signature != null)
+            if (IsFunction || signature?.IsFunction == true)
             {
                 dc.Out("function ");
             }
             dc.Out(Name);
-            if (Parameters.Count > 0)
-            {
-                dc.Out("(");
-                for (int i = 0; i < Parameters.Count; i++)
-                {
-                    if (i > 0)
-                    {
-                        dc.Out(", ");
-                    }
-                    if (i < (signature?.ParameterTypes.Length ?? 0) && signature.ParameterTypes[i] == ParameterType.Ref)
-                    {
-                        dc.Out("ref ");
-                    }
-                    else if (i < (signature?.ParameterTypes.Length ?? 0) && signature.ParameterTypes[i] == ParameterType.Divert)
-                    {
-                        dc.Out("-> ");
-                    }
-                    dc.Out(Parameters[i]);
-                }
-                dc.Out(")");
-            }
+            dc.WriteParameterList(Name, Parameters);
             dc.Out(" ==\n");
 
             Content.Decompile(dc);
@@ -960,12 +1032,14 @@ namespace inkdc
     class CompiledStitch : ICompiledStructure
     {
         private readonly string name;
+        private readonly string qualifiedName;
         private readonly CompiledContainer container;
         private readonly List<string> parameters;
 
-        public CompiledStitch(string name, CompiledContainer container, List<string> parameters)
+        public CompiledStitch(string name, string qualifiedName, CompiledContainer container, List<string> parameters)
         {
             this.name = name;
+            this.qualifiedName = qualifiedName;
             this.container = container;
             this.parameters = parameters;
         }
@@ -973,21 +1047,7 @@ namespace inkdc
         public void Decompile(StoryDecompiler dc)
         {
             dc.Out("= " + name);
-            if (parameters.Count > 0)
-            {
-                //TODO DRY: the same code shows up (twice!) in CompiledKnot.Decompile too
-                dc.Out("(");
-                for (int i = 0; i < parameters.Count; i++)
-                {
-                    if (i > 0)
-                    {
-                        dc.Out(", ");
-                    }
-                    // TODO ref parameters
-                    dc.Out(parameters[i]);
-                }
-                dc.Out(")");
-            }
+            dc.WriteParameterList(qualifiedName, parameters);
             dc.EnsureNewLine();
             container.Decompile(dc);
         }
@@ -1010,7 +1070,7 @@ namespace inkdc
                     dc.Out("-> " + dc.FormatDivertTarget(target));
                     break;
                 case StringValue text:
-                    new QuotedString(new() { new QuotedText(text.value) }).Decompile(dc);
+                    dc.WriteQuotedString(new[] { new CompiledObject(text) });
                     break;
                 case VariablePointerValue pointer:
                     dc.Out(pointer.variableName);
